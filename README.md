@@ -10,7 +10,7 @@ Requires Python ≥ 3.11 (standard library only) and `virsh`, `virt-clone`, `qem
 
 ## Config
 
-`~/.config/vmctl/config.toml` (under sudo: the invoking user's home):
+Run `vmctl config init` to create a template at the default location (`--force` overwrites an existing file; `--config FILE` picks another path). The file is `~/.config/vmctl/config.toml` (under sudo: the invoking user's home):
 
 ```toml
 uri         = "qemu:///system"              # optional
