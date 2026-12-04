@@ -1,0 +1,848 @@
+#!/usr/bin/env python3
+"""vmctl - clone, update, list and archive VMs on a single KVM/libvirt host.
+
+Standard library only (Python >= 3.11). See README.md and spec.md.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import tomllib
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+VERBOSE = False
+
+REQUIRED_COMMANDS = {
+    "virsh": "libvirt-clients",
+    "virt-clone": "virtinst",
+    "qemu-img": "qemu-utils",
+}
+
+EXAMPLE_CONFIG = """\
+# ~/.config/vmctl/config.toml
+uri         = "qemu:///system"              # optional, default shown
+vm_dir      = "/var/lib/libvirt/images"     # where clone disks are created
+archive_dir = "/srv/vm-archives"            # required: where archives go
+
+[bases.kali]                                # "kali" is the name used on the CLI
+domain = "kali-base"                        # libvirt VM name (required)
+os     = "linux"                            # "linux" | "windows" (required)
+
+[bases.win11]
+domain = "win11-base"
+os     = "windows"
+"""
+
+BASE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+CLONE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}")
+
+LINUX_SCRIPT = r"""set -e
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_LISTCHANGES_FRONTEND=none
+if command -v apt-get >/dev/null; then
+  dpkg --configure -a
+  apt-get -o DPkg::Lock::Timeout=600 update
+  apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+  apt-get -y autoremove --purge
+  apt-get clean
+elif command -v dnf >/dev/null; then
+  dnf -y upgrade --refresh && dnf -y autoremove
+elif command -v pacman >/dev/null; then
+  pacman -Syu --noconfirm
+else
+  echo "no supported package manager" >&2; exit 2
+fi
+if [ -f /var/run/reboot-required ]; then echo VMCTL_REBOOT_REQUIRED; fi
+"""
+
+WINDOWS_SCRIPT = r"""$ErrorActionPreference = 'Stop'
+try {
+  $session  = New-Object -ComObject Microsoft.Update.Session
+  $searcher = $session.CreateUpdateSearcher()
+  $found    = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+  $coll     = New-Object -ComObject Microsoft.Update.UpdateColl
+  foreach ($u in $found.Updates) {
+    if ($u.Title -like '*Preview*') { continue }
+    if (-not $u.EulaAccepted) { $u.AcceptEula() }
+    [void]$coll.Add($u)
+  }
+  if ($coll.Count -eq 0) { 'VMCTL_NO_UPDATES'; exit 0 }
+  "Found $($coll.Count) update(s)"
+  $dl = $session.CreateUpdateDownloader()
+  $dl.Updates = $coll
+  $dr = $dl.Download()
+  $inst = $session.CreateUpdateInstaller()
+  $inst.Updates = $coll
+  $ir = $inst.Install()
+  for ($i = 0; $i -lt $coll.Count; $i++) {
+    "{0} : result code {1}" -f $coll.Item($i).Title, $ir.GetUpdateResult($i).ResultCode
+  }
+  if ($ir.RebootRequired) { 'VMCTL_REBOOT_REQUIRED' }
+  if ($ir.ResultCode -ne 2 -and $ir.ResultCode -ne 3) {
+    "VMCTL_ERROR result code $($ir.ResultCode), HResult 0x{0:X8}" -f $ir.HResult
+    exit 1
+  }
+} catch {
+  "VMCTL_ERROR 0x{0:X8}: {1}" -f $_.Exception.HResult, $_.Exception.Message
+  exit 1
+}
+"""
+
+
+class VmctlError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def info(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def warn(msg: str) -> None:
+    print(f"vmctl: warning: {msg}", file=sys.stderr, flush=True)
+
+
+def gib(n: float) -> str:
+    return f"{n / 2**30:.1f} GiB"
+
+
+def timestamp() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def user_home() -> Path:
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and os.geteuid() == 0:
+        try:
+            return Path(pwd.getpwnam(sudo_user).pw_dir)
+        except KeyError:
+            pass
+    return Path.home()
+
+
+def run(cmd: list[str], *, capture: bool = True, check: bool = True,
+        what: str | None = None) -> subprocess.CompletedProcess:
+    if VERBOSE:
+        print("+ " + shlex.join(cmd), file=sys.stderr, flush=True)
+    try:
+        p = subprocess.run(cmd, capture_output=capture, text=True)
+    except FileNotFoundError:
+        raise VmctlError(f"command not found: {cmd[0]}")
+    if check and p.returncode != 0:
+        detail = ((p.stderr or "") + (p.stdout or "")).strip() if capture else ""
+        label = what or shlex.join(cmd[:3])
+        raise VmctlError(f"{label} failed (exit {p.returncode})" + (f": {detail}" if detail else ""))
+    return p
+
+
+def check_dependencies() -> None:
+    missing = [(c, pkg) for c, pkg in REQUIRED_COMMANDS.items() if not shutil.which(c)]
+    if missing:
+        lines = [f"'{c}' not found - install package {pkg}" for c, pkg in missing]
+        raise VmctlError("; ".join(lines))
+
+
+# --------------------------------------------------------------------------
+# configuration
+# --------------------------------------------------------------------------
+
+@dataclass
+class Base:
+    name: str
+    domain: str
+    os: str
+
+
+@dataclass
+class Config:
+    path: Path
+    uri: str
+    vm_dir: Path
+    archive_dir: Path
+    bases: dict[str, Base] = field(default_factory=dict)
+
+
+def default_config_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(xdg) if xdg else user_home() / ".config"
+    return root / "vmctl" / "config.toml"
+
+
+def load_config(path: Path) -> Config:
+    if not path.exists():
+        raise VmctlError(
+            f"Config file not found: {path}\nCreate it, for example:\n\n{EXAMPLE_CONFIG}")
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise VmctlError(f"Invalid TOML in {path}: {e}")
+
+    def err(msg: str) -> VmctlError:
+        return VmctlError(f"{path}: {msg}")
+
+    known = {"uri", "vm_dir", "archive_dir", "bases"}
+    for k in data:
+        if k not in known:
+            raise err(f"unknown key '{k}'")
+
+    def get_str(key: str, default: str | None, absolute: bool = False) -> str:
+        if key not in data:
+            if default is None:
+                raise err(f"missing required key '{key}'")
+            return default
+        v = data[key]
+        if not isinstance(v, str) or not v:
+            raise err(f"key '{key}' must be a string")
+        if absolute and not os.path.isabs(v):
+            raise err(f"key '{key}' must be an absolute path")
+        return v
+
+    uri = get_str("uri", "qemu:///system")
+    vm_dir = get_str("vm_dir", "/var/lib/libvirt/images", absolute=True)
+    archive_dir = get_str("archive_dir", None, absolute=True)
+
+    bases_raw = data.get("bases", {})
+    if not isinstance(bases_raw, dict):
+        raise err("key 'bases' must be a table")
+    bases: dict[str, Base] = {}
+    for name, b in bases_raw.items():
+        if not BASE_NAME_RE.fullmatch(name):
+            raise err(f"base name 'bases.{name}' must match [a-z0-9][a-z0-9-]*")
+        if not isinstance(b, dict):
+            raise err(f"key 'bases.{name}' must be a table")
+        for k in b:
+            if k not in ("domain", "os"):
+                raise err(f"unknown key 'bases.{name}.{k}'")
+        for k in ("domain", "os"):
+            if k not in b:
+                raise err(f"missing required key 'bases.{name}.{k}'")
+            if not isinstance(b[k], str) or not b[k]:
+                raise err(f"key 'bases.{name}.{k}' must be a string")
+        if b["os"] not in ("linux", "windows"):
+            raise err(f"key 'bases.{name}.os' must be \"linux\" or \"windows\"")
+        bases[name] = Base(name, b["domain"], b["os"])
+    return Config(path, uri, Path(vm_dir), Path(archive_dir), bases)
+
+
+def get_base(cfg: Config, name: str) -> Base:
+    if name not in cfg.bases:
+        known = ", ".join(cfg.bases) or "none"
+        raise VmctlError(f"Base '{name}' not in {cfg.path} (known: {known})")
+    return cfg.bases[name]
+
+
+# --------------------------------------------------------------------------
+# libvirt helpers
+# --------------------------------------------------------------------------
+
+def virsh(cfg: Config, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return run(["virsh", "-c", cfg.uri, *args], check=check, what=f"virsh {args[0]}")
+
+
+def list_domains(cfg: Config) -> list[tuple[str, str]]:
+    """Return [(name, state)] for all domains."""
+    out = virsh(cfg, "list", "--all").stdout
+    rows = []
+    for line in out.splitlines()[2:]:
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            rows.append((parts[1], parts[2].strip()))
+    return rows
+
+
+def domain_exists(cfg: Config, domain: str) -> bool:
+    return any(n == domain for n, _ in list_domains(cfg))
+
+
+def domain_state(cfg: Config, domain: str) -> str:
+    return virsh(cfg, "domstate", domain).stdout.strip()
+
+
+@dataclass
+class Disk:
+    target: str
+    path: Path | None
+    fmt: str
+    readonly: bool
+
+
+@dataclass
+class DomInfo:
+    xml: str
+    uuid: str
+    disks: list[Disk]
+    nvram: Path | None
+
+
+def domain_info(cfg: Config, domain: str) -> DomInfo:
+    xml = virsh(cfg, "dumpxml", "--inactive", domain).stdout
+    root = ET.fromstring(xml)
+    disks = []
+    for d in root.findall("./devices/disk"):
+        if d.get("device") != "disk":
+            continue
+        src = d.find("source")
+        path = None
+        if src is not None:
+            p = src.get("file") or src.get("dev")
+            path = Path(p) if p else None
+        drv = d.find("driver")
+        fmt = drv.get("type", "raw") if drv is not None else "raw"
+        tgt = d.find("target")
+        disks.append(Disk(tgt.get("dev") if tgt is not None else f"disk{len(disks)}",
+                          path, fmt, d.find("readonly") is not None))
+    nv = root.find("./os/nvram")
+    nvram = Path(nv.text.strip()) if nv is not None and nv.text and nv.text.strip() else None
+    uuid = (root.findtext("uuid") or "").strip()
+    return DomInfo(xml, uuid, disks, nvram)
+
+
+def used_bytes(path: Path) -> int:
+    return os.stat(path).st_blocks * 512
+
+
+def wait_for_state(cfg: Config, domain: str, wanted: str, timeout: float) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if domain_state(cfg, domain) == wanted:
+            return True
+        time.sleep(3)
+    return domain_state(cfg, domain) == wanted
+
+
+def graceful_shutdown(cfg: Config, domain: str, timeout: float = 300) -> bool:
+    if domain_state(cfg, domain) == "shut off":
+        return True
+    virsh(cfg, "shutdown", domain)
+    return wait_for_state(cfg, domain, "shut off", timeout)
+
+
+# --------------------------------------------------------------------------
+# clone
+# --------------------------------------------------------------------------
+
+def cmd_clone(cfg: Config, args: argparse.Namespace) -> int:
+    base = get_base(cfg, args.base)
+    if not domain_exists(cfg, base.domain):
+        raise VmctlError(f"Base '{base.name}' domain '{base.domain}' does not exist in libvirt - "
+                         "check the config or create the VM")
+    name = args.new_name
+    if not CLONE_NAME_RE.fullmatch(name):
+        raise VmctlError(f"Invalid VM name '{name}': use letters, digits and '-', "
+                         "starting with a letter or digit, at most 63 characters")
+    if domain_exists(cfg, name):
+        raise VmctlError(f"A VM named '{name}' already exists - choose another name")
+    if domain_state(cfg, base.domain) != "shut off":
+        raise VmctlError(f"Base '{base.name}' ({base.domain}) is running - shut it down first")
+    if not cfg.vm_dir.is_dir():
+        raise VmctlError(f"vm_dir {cfg.vm_dir} does not exist - create it or fix the config")
+
+    disks = [d for d in domain_info(cfg, base.domain).disks if not d.readonly]
+    if not disks:
+        raise VmctlError(f"Base '{base.name}' has no writable disks to clone")
+    targets: list[Path] = []
+    for i, d in enumerate(disks):
+        if d.path is None:
+            raise VmctlError(f"Disk '{d.target}' of '{base.domain}' has no file source - cannot clone")
+        ext = {"qcow2": "qcow2", "raw": "img"}.get(d.fmt, d.fmt)
+        suffix = "" if i == 0 else f"-{i + 1}"
+        t = cfg.vm_dir / f"{name}{suffix}.{ext}"
+        if t.exists():
+            raise VmctlError(f"{t} already exists - remove it or choose another name")
+        targets.append(t)
+
+    cmd = ["virt-clone", "--connect", cfg.uri, "--original", base.domain, "--name", name]
+    for t in targets:
+        cmd += ["--file", str(t)]
+    try:
+        run(cmd, capture=False, what="virt-clone")
+    except (VmctlError, KeyboardInterrupt) as e:
+        info("Clone failed - cleaning up partial clone")
+        cleanup_clone(cfg, name, targets)
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        raise VmctlError(f"{e}. Partial clone removed; fix the problem and retry")
+
+    info(f"Cloned '{base.domain}' to '{name}'")
+    if args.start:
+        virsh(cfg, "start", name)
+        info(f"Started '{name}'. Open its console with:")
+        info(f"  virt-viewer --connect {cfg.uri} {name}")
+    return 0
+
+
+def cleanup_clone(cfg: Config, name: str, targets: list[Path]) -> None:
+    try:
+        if domain_exists(cfg, name):
+            virsh(cfg, "undefine", "--nvram", name, check=False)
+    except VmctlError:
+        pass
+    for t in targets:
+        try:
+            t.unlink(missing_ok=True)
+        except OSError as e:
+            warn(f"could not delete {t}: {e}")
+
+
+# --------------------------------------------------------------------------
+# guest agent
+# --------------------------------------------------------------------------
+
+def agent_cmd(cfg: Config, domain: str, payload: dict, timeout: int = 30) -> dict:
+    p = virsh(cfg, "qemu-agent-command", domain, json.dumps(payload),
+              "--timeout", str(timeout))
+    try:
+        return json.loads(p.stdout)
+    except json.JSONDecodeError:
+        raise VmctlError(f"Unexpected guest agent reply from '{domain}': {p.stdout.strip()}")
+
+
+def agent_alive(cfg: Config, domain: str) -> bool:
+    if VERBOSE:
+        print("+ guest-ping " + domain, file=sys.stderr)
+    p = subprocess.run(["virsh", "-c", cfg.uri, "qemu-agent-command", domain,
+                        '{"execute":"guest-ping"}', "--timeout", "5"],
+                       capture_output=True, text=True)
+    return p.returncode == 0
+
+
+def wait_agent(cfg: Config, domain: str, timeout: float = 600) -> None:
+    end = time.monotonic() + timeout
+    while True:
+        if agent_alive(cfg, domain):
+            return
+        if time.monotonic() >= end:
+            raise VmctlError(f"Guest agent in '{domain}' did not respond within "
+                             f"{int(timeout // 60)} min - is qemu-guest-agent installed and running?")
+        time.sleep(5)
+
+
+class Log:
+    def __init__(self, path: Path):
+        self.path = path
+        self.f = open(path, "w", encoding="utf-8")
+
+    def write(self, text: str) -> None:
+        if not text:
+            return
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        sys.stdout.flush()
+        self.f.write(text if text.endswith("\n") else text + "\n")
+        self.f.flush()
+
+    def close(self) -> None:
+        self.f.close()
+
+
+def guest_exec(cfg: Config, domain: str, path: str, argv: list[str], log: Log) -> tuple[int, str]:
+    """Run a command in the guest; return (exit code, combined output)."""
+    r = agent_cmd(cfg, domain, {"execute": "guest-exec", "arguments": {
+        "path": path, "arg": argv, "capture-output": True}})
+    pid = r["return"]["pid"]
+    start = time.monotonic()
+    announced = 0
+    while True:
+        st = agent_cmd(cfg, domain, {"execute": "guest-exec-status",
+                                     "arguments": {"pid": pid}})["return"]
+        if st.get("exited"):
+            out = ""
+            for key in ("out-data", "err-data"):
+                if st.get(key):
+                    out += base64.b64decode(st[key]).decode("utf-8", "replace").replace("\r\n", "\n")
+            log.write(out.rstrip("\n"))
+            code = st.get("exitcode")
+            if code is None:
+                code = 128 + int(st.get("signal", 0))
+            return code, out
+        time.sleep(5)
+        minutes = int((time.monotonic() - start) // 60)
+        if minutes > announced:
+            announced = minutes
+            log.write(f"still running ({minutes} min)")
+
+
+# --------------------------------------------------------------------------
+# update
+# --------------------------------------------------------------------------
+
+def tail(text: str, n: int = 30) -> str:
+    return "\n".join(text.strip().splitlines()[-n:])
+
+
+def update_linux(cfg: Config, base: Base, log: Log) -> str:
+    code, out = guest_exec(cfg, base.domain, "/bin/sh", ["-c", LINUX_SCRIPT], log)
+    if code != 0:
+        hint = ""
+        if "NO_PUBKEY" in out or "EXPKEYSIG" in out:
+            hint = (" - the Kali archive signing key has expired; refresh it as described in "
+                    "Kali's documentation (kali-archive-keyring, https://www.kali.org/docs/)")
+        print(f"Last 30 lines of output:\n{tail(out)}")
+        return f"FAILED: update exited with code {code}{hint}"
+    lines = out.splitlines()
+    if "VMCTL_REBOOT_REQUIRED" in (l.strip() for l in lines):
+        return "OK — reboot required"
+    if re.search(r"\b0 upgraded, 0 newly installed", out):
+        return "NO UPDATES"
+    return "OK"
+
+
+def reboot_and_wait(cfg: Config, domain: str, log: Log, timeout: float = 1800) -> None:
+    log.write("Rebooting guest ...")
+    virsh(cfg, "reboot", domain, "--mode", "agent")
+    end = time.monotonic() + timeout
+    while agent_alive(cfg, domain):
+        if time.monotonic() >= end:
+            raise VmctlError(f"'{domain}' did not go down for reboot within {int(timeout // 60)} min")
+        time.sleep(5)
+    while not agent_alive(cfg, domain):
+        if time.monotonic() >= end:
+            raise VmctlError(f"Guest agent in '{domain}' did not come back within "
+                             f"{int(timeout // 60)} min after reboot")
+        time.sleep(5)
+
+
+def update_windows(cfg: Config, base: Base, log: Log) -> str:
+    encoded = base64.b64encode(WINDOWS_SCRIPT.encode("utf-16-le")).decode()
+    argv = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+    installed_any = False
+    reboot_pending = False
+    for rnd in range(1, 4):
+        log.write(f"--- Windows Update round {rnd}/3 ---")
+        code, out = guest_exec(cfg, base.domain, "powershell.exe", argv, log)
+        if code != 0:
+            m = re.search(r"VMCTL_ERROR (.*)", out)
+            reason = m.group(1).strip() if m else f"exit code {code}"
+            return (f"FAILED: {reason} - run Windows Update in '{base.domain}' by hand")
+        if "VMCTL_NO_UPDATES" in out:
+            break
+        installed_any = True
+        if "VMCTL_REBOOT_REQUIRED" in out:
+            if rnd == 3:
+                reboot_pending = True
+                break
+            reboot_and_wait(cfg, base.domain, log)
+    if not installed_any:
+        return "NO UPDATES"
+    return "OK — reboot required" if reboot_pending else "OK"
+
+
+def update_one(cfg: Config, base: Base, keep_running: bool) -> str:
+    if not domain_exists(cfg, base.domain):
+        return f"FAILED: domain '{base.domain}' does not exist in libvirt"
+    log_dir = user_home() / ".cache" / "vmctl" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"{base.name}-{timestamp()}.log"
+    log = Log(log_path)
+    was_running = domain_state(cfg, base.domain) == "running"
+    result: str
+    try:
+        if not was_running:
+            log.write(f"Starting {base.domain} ...")
+            virsh(cfg, "start", base.domain)
+        log.write("Waiting for guest agent ...")
+        wait_agent(cfg, base.domain)
+        log.write("Running update ...")
+        result = (update_linux if base.os == "linux" else update_windows)(cfg, base, log)
+    except VmctlError as e:
+        log.write(f"Error: {e}")
+        result = f"FAILED: {e}"
+    finally:
+        log.close()
+        if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+            try:
+                pw = pwd.getpwnam(os.environ["SUDO_USER"])
+                os.chown(log_path, pw.pw_uid, pw.pw_gid)
+            except (KeyError, OSError):
+                pass
+    if not was_running and not keep_running:
+        try:
+            info(f"Shutting down {base.domain} ...")
+            if not graceful_shutdown(cfg, base.domain):
+                msg = f"shutdown of '{base.domain}' timed out after 5 min (not forced off)"
+                result = (f"FAILED: update finished ({result}) but {msg}"
+                          if not result.startswith("FAILED") else f"{result}; {msg}")
+        except VmctlError as e:
+            result = f"FAILED: {e}"
+    if result.startswith("FAILED"):
+        result += f" (log: {log_path})"
+    return result
+
+
+def cmd_update(cfg: Config, args: argparse.Namespace) -> int:
+    names = list(cfg.bases) if args.all else args.bases
+    bases = [get_base(cfg, n) for n in names]
+    if not bases:
+        raise VmctlError(f"No bases configured in {cfg.path}")
+    results = []
+    for b in bases:
+        info(f"=== Updating {b.name} ({b.domain}) ===")
+        try:
+            res = update_one(cfg, b, args.keep_running)
+        except VmctlError as e:
+            res = f"FAILED: {e}"
+        results.append((b.name, res))
+        info(f"{b.name}: {res}")
+    info("")
+    info("Summary:")
+    for n, r in results:
+        info(f"  {n}: {r}")
+    return 1 if any(r.startswith("FAILED") for _, r in results) else 0
+
+
+# --------------------------------------------------------------------------
+# list
+# --------------------------------------------------------------------------
+
+def print_table(header: list[str], rows: list[list[str]]) -> None:
+    widths = [max(len(r[i]) for r in [header, *rows]) for i in range(len(header))]
+    for r in [header, *rows]:
+        info("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+
+
+def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
+    by_domain = {b.domain: b.name for b in cfg.bases.values()}
+    domains = list_domains(cfg)
+    existing = {n for n, _ in domains}
+    rows = []
+    for name, state in domains:
+        size = 0
+        known = False
+        try:
+            for d in domain_info(cfg, name).disks:
+                if d.path and d.path.is_file():
+                    size += used_bytes(d.path)
+                    known = True
+        except (VmctlError, OSError, ET.ParseError):
+            known = False
+        rows.append([name, state, by_domain.get(name, ""), gib(size) if known else "?"])
+    for b in cfg.bases.values():
+        if b.domain not in existing:
+            rows.append([b.domain, "missing", b.name, "-"])
+    print_table(["NAME", "STATE", "BASE", "DISK SIZE"], rows)
+
+    if args.archives:
+        info("")
+        files = []
+        if cfg.archive_dir.is_dir():
+            files = sorted(p for p in cfg.archive_dir.iterdir() if p.is_file())
+        if not files:
+            info(f"No archives in {cfg.archive_dir}")
+        else:
+            arows = []
+            for p in files:
+                st = p.stat()
+                arows.append([p.name, gib(st.st_size),
+                              datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")])
+            print_table(["ARCHIVE", "SIZE", "DATE"], arows)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# archive
+# --------------------------------------------------------------------------
+
+def convert_disk(src: Disk, out: Path) -> None:
+    base = ["qemu-img", "convert", "-c", "-f", src.fmt, "-O", "qcow2"]
+    p = run([*base, "-o", "compression_type=zstd", str(src.path), str(out)], check=False)
+    if p.returncode != 0:
+        out.unlink(missing_ok=True)
+        run([*base, str(src.path), str(out)], what="qemu-img convert")
+
+
+def verify_archive(part: Path, disks: list[Disk]) -> None:
+    with tarfile.open(part) as tf:
+        names = tf.getnames()
+        if "domain.xml" not in names:
+            raise VmctlError("verification failed: domain.xml missing from archive")
+        for d in disks:
+            member = f"{d.target}.qcow2"
+            if member not in names:
+                raise VmctlError(f"verification failed: {member} missing from archive")
+            tmp = part.with_name(f".verify-{d.target}.qcow2")
+            try:
+                with tf.extractfile(member) as src, open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+                run(["qemu-img", "check", "-f", "qcow2", str(tmp)],
+                    what=f"qemu-img check of {member}")
+                js = json.loads(run(["qemu-img", "info", "-f", "qcow2",
+                                     "--output=json", str(tmp)]).stdout)
+                if "backing-filename" in js:
+                    raise VmctlError(f"verification failed: {member} still has a backing file")
+            finally:
+                tmp.unlink(missing_ok=True)
+
+
+def cmd_archive(cfg: Config, args: argparse.Namespace) -> int:
+    vm = args.vm
+    if not domain_exists(cfg, vm):
+        raise VmctlError(f"VM '{vm}' does not exist - see 'vmctl list'")
+    keep = args.keep
+    base_names = {b.domain: b.name for b in cfg.bases.values()}
+    if vm in base_names:
+        if not args.force:
+            raise VmctlError(f"'{vm}' is the configured base '{base_names[vm]}' - "
+                             "use --force to archive it (the VM is then kept)")
+        keep = True
+
+    dinfo = domain_info(cfg, vm)
+    disks = [d for d in dinfo.disks if d.path is not None]
+    for d in disks:
+        if not d.path.is_file():
+            raise VmctlError(f"Disk {d.path} of '{vm}' is not a regular file - cannot archive")
+    used = sum(used_bytes(d.path) for d in disks)
+
+    cfg.archive_dir.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(cfg.archive_dir).free
+    if free < used:
+        raise VmctlError(f"Not enough space in {cfg.archive_dir}: need ~{used / 2**30:.0f} GiB, "
+                         f"{free / 2**30:.0f} GiB free")
+
+    if domain_state(cfg, vm) != "shut off":
+        info(f"Shutting down {vm} ...")
+        if not graceful_shutdown(cfg, vm):
+            if args.force:
+                warn(f"'{vm}' did not shut down within 5 min - powering off")
+                virsh(cfg, "destroy", vm)
+            else:
+                raise VmctlError(f"'{vm}' did not shut down within 5 min - "
+                                 "shut it down by hand or use --force to power it off")
+
+    final = cfg.archive_dir / f"{vm}-{timestamp()}.vmarchive.tar"
+    part = final.with_name(final.name + ".part")
+    tmp_disks: list[Path] = []
+    try:
+        with tarfile.open(part, "w") as tf:
+            data = dinfo.xml.encode()
+            ti = tarfile.TarInfo("domain.xml")
+            ti.size = len(data)
+            ti.mtime = int(time.time())
+            tf.addfile(ti, io.BytesIO(data))
+            for d in disks:
+                info(f"Compressing {d.path} ({d.target}) ...")
+                tmp = cfg.archive_dir / f".{vm}-{d.target}.qcow2.tmp"
+                tmp_disks.append(tmp)
+                convert_disk(d, tmp)
+                tf.add(tmp, arcname=f"{d.target}.qcow2")
+                tmp.unlink(missing_ok=True)
+            if dinfo.nvram and dinfo.nvram.is_file():
+                tf.add(dinfo.nvram, arcname="nvram.fd")
+            tpm = Path("/var/lib/libvirt/swtpm") / dinfo.uuid
+            if dinfo.uuid and tpm.is_dir():
+                tf.add(tpm, arcname="tpm")
+        info("Verifying archive ...")
+        verify_archive(part, disks)
+        os.rename(part, final)
+    except KeyboardInterrupt:
+        for t in tmp_disks:
+            t.unlink(missing_ok=True)
+        print(f"\nInterrupted - partial archive left at {part}; VM not deleted", file=sys.stderr)
+        raise
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    finally:
+        for t in tmp_disks:
+            t.unlink(missing_ok=True)
+
+    after = final.stat().st_size
+    info(f"Archive: {final}")
+    info(f"Size before: {gib(used)}, after: {gib(after)}")
+
+    if keep:
+        info(f"VM '{vm}' kept")
+        return 0
+
+    undefine = ["undefine", vm] + (["--nvram"] if dinfo.nvram else [])
+    virsh(cfg, *undefine)
+    vm_root = os.path.realpath(cfg.vm_dir)
+    for d in disks:
+        real = os.path.realpath(d.path)
+        if real.startswith(vm_root + os.sep):
+            try:
+                os.unlink(real)
+            except OSError as e:
+                warn(f"could not delete {real}: {e}")
+        else:
+            warn(f"{d.path} is outside {cfg.vm_dir} - not deleted")
+    tpm =Path("/var/lib/libvirt/swtpm") / dinfo.uuid
+    if dinfo.uuid and tpm.is_dir():
+        shutil.rmtree(tpm, ignore_errors=True)
+    info(f"VM '{vm}' removed")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="vmctl", description="Clone, update, list and archive KVM VMs.")
+    p.add_argument("--config", metavar="FILE", help="config file (default: ~/.config/vmctl/config.toml)")
+    p.add_argument("-v", "--verbose", action="store_true", help="print each external command")
+    sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
+
+    c = sub.add_parser("clone", help="clone a base VM into a new independent VM")
+    c.add_argument("base")
+    c.add_argument("new_name")
+    c.add_argument("--start", action="store_true", help="boot the clone afterwards")
+    c.set_defaults(func=cmd_clone)
+
+    u = sub.add_parser("update", help="update base VMs through the guest agent")
+    u.add_argument("bases", nargs="*", metavar="base")
+    u.add_argument("--all", action="store_true", help="update every configured base")
+    u.add_argument("--keep-running", action="store_true",
+                   help="do not shut the VM down afterwards")
+    u.set_defaults(func=cmd_update)
+
+    ls = sub.add_parser("list", help="list VMs")
+    ls.add_argument("--archives", action="store_true", help="also list files in archive_dir")
+    ls.set_defaults(func=cmd_list)
+
+    a = sub.add_parser("archive", help="archive a VM into archive_dir and remove it")
+    a.add_argument("vm")
+    a.add_argument("--keep", action="store_true", help="keep the VM after archiving")
+    a.add_argument("--force", action="store_true",
+                   help="allow archiving a base; power off a VM that will not shut down")
+    a.set_defaults(func=cmd_archive)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    global VERBOSE
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    VERBOSE = args.verbose
+    if args.command == "update" and bool(args.bases) == bool(args.all):
+        parser.error("update needs either one or more bases or --all (not both)")
+    try:
+        check_dependencies()
+        path = Path(args.config).expanduser() if args.config else default_config_path()
+        cfg = load_config(path)
+        return args.func(cfg, args)
+    except VmctlError as e:
+        print(f"vmctl: error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nvmctl: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
