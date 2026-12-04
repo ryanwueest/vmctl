@@ -29,6 +29,11 @@ os     = "linux"                            # or "windows"
     vmctl [--config FILE] [-v] list [--archives]
     vmctl [--config FILE] [-v] archive <vm> [--keep] [--force]
 
+    vmctl [--config FILE] config init [--force]
+    vmctl [--config FILE] config validate
+
+`config validate` checks syntax, unknown keys and types (exit 1 with the key named on error), then warns if `vm_dir`/`archive_dir` are missing or unwritable or a base's libvirt domain doesn't exist.
+
 Update logs go to `~/.cache/vmctl/logs/`. Exit codes: 0 ok, 1 error, 2 usage.
 
 ## One-time setup of a base VM
