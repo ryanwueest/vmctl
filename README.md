@@ -1,6 +1,6 @@
 # vmctl
 
-Small CLI for one KVM/libvirt host: clone a base VM, update bases through the QEMU guest agent, list VMs, archive a VM. See [spec.md](spec.md).
+Small CLI for one KVM/libvirt host: clone a base VM, update bases through the QEMU guest agent, list VMs, archive a VM.
 
 Requires Python ≥ 3.11 (standard library only) and `virsh`, `virt-clone`, `qemu-img` (`libvirt-clients`, `virtinst`, `qemu-utils`).
 
