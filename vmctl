@@ -159,6 +159,48 @@ def check_dependencies() -> None:
 
 
 # --------------------------------------------------------------------------
+# privilege checks
+# --------------------------------------------------------------------------
+
+def dir_writable(path: Path) -> bool:
+    """True if path (or, if it doesn't exist yet, its nearest existing parent) is writable."""
+    p = path
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p.is_dir() and os.access(p, os.W_OK | os.X_OK)
+
+
+def access_error(problems: list[str]) -> VmctlError:
+    if os.geteuid() != 0:
+        hint = "Try again with sudo:  sudo " + shlex.join([Path(sys.argv[0]).name, *sys.argv[1:]])
+    else:
+        hint = ("Already running as root - check ownership, read-only mounts "
+                "and SELinux labels on the paths above")
+    return VmctlError("Insufficient permissions:\n  - " + "\n  - ".join(problems) + "\n" + hint)
+
+
+def preflight(cfg: Config, args: argparse.Namespace) -> None:
+    """Fail early, with a sudo hint, if this command will lack the access it needs."""
+    problems: list[str] = []
+    p = subprocess.run(["virsh", "-c", cfg.uri, "list", "--all"], capture_output=True, text=True)
+    if VERBOSE:
+        print(f"+ virsh -c {cfg.uri} list --all", file=sys.stderr)
+    if p.returncode != 0:
+        reason = (p.stderr.strip().splitlines() or ["unknown error"])[-1]
+        problems.append(f"cannot manage libvirt at {cfg.uri}: {reason}")
+    if args.command == "clone" and not dir_writable(cfg.vm_dir):
+        problems.append(f"cannot write to vm_dir {cfg.vm_dir}")
+    if args.command == "archive":
+        if not dir_writable(cfg.archive_dir):
+            problems.append(f"cannot write to archive_dir {cfg.archive_dir}")
+        is_base = any(b.domain == args.vm for b in cfg.bases.values())
+        if not (args.keep or is_base) and not dir_writable(cfg.vm_dir):
+            problems.append(f"cannot delete disks in vm_dir {cfg.vm_dir}")
+    if problems:
+        raise access_error(problems)
+
+
+# --------------------------------------------------------------------------
 # configuration
 # --------------------------------------------------------------------------
 
@@ -706,6 +748,14 @@ def cmd_archive(cfg: Config, args: argparse.Namespace) -> int:
     for d in disks:
         if not d.path.is_file():
             raise VmctlError(f"Disk {d.path} of '{vm}' is not a regular file - cannot archive")
+    problems = [f"cannot read {p}" for p in
+                [d.path for d in disks] + ([dinfo.nvram] if dinfo.nvram and dinfo.nvram.exists() else [])
+                if not os.access(p, os.R_OK)]
+    tpm_dir = Path("/var/lib/libvirt/swtpm") / dinfo.uuid
+    if dinfo.uuid and tpm_dir.exists() and not os.access(tpm_dir, os.R_OK | os.X_OK):
+        problems.append(f"cannot read TPM state {tpm_dir}")
+    if problems:
+        raise access_error(problems)
     used = sum(used_bytes(d.path) for d in disks)
 
     cfg.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -902,6 +952,7 @@ def main(argv: list[str] | None = None) -> int:
             return args.func(path, args)
         check_dependencies()
         cfg = load_config(path)
+        preflight(cfg, args)
         return args.func(cfg, args)
     except VmctlError as e:
         print(f"vmctl: error: {e}", file=sys.stderr)
